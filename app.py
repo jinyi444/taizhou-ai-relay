@@ -36,10 +36,13 @@ BINARY_HASH = ("6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f
 CACHE = Path(os.getenv("MODEL_CACHE", ".model-cache")).resolve()
 TOKEN_HASH = os.getenv("PHONE_TOKEN_SHA256", "").strip().lower()
 CONFIGURED = re.fullmatch("[0-9a-f]{64}", TOKEN_HASH) is not None
-SYSTEM = ("你是台州话助手。用简洁自然的普通话直接回答，一到三句话，适合朗读。"
-          "浙江台州方言中，天酿是明天，晏界头是下午，弗是“不”，哪搭是哪里。"
-          "注意椒江、黄岩、路桥、温岭和否定词。复述行程时保留时间、原地点和改去的地点。"
-          "听不清就追问。没有联网查询和代办能力，不编造实时消息。")
+SYSTEM = ("你是陪人聊天的浙江台州话助手。用自然的普通话回答，一两句短句，便于朗读。"
+          "用户说的是吴语，转写可能有同音错字。天酿是明天，晏界头是下午，弗是否定，哪搭是哪里，搭可以表示和。"
+          "椒江、黄岩、路桥是浙江省台州市的区，温岭是台州代管的县级市。"
+          "听懂问题就直接回答。复述安排时保留时间、否定词和改去的地点。"
+          "如果话没讲完或转写不通顺，抓住听懂的主题，用一句短问句确认对方的意思。"
+          "例如听到一半买菜的事，可以问“你想问去哪里买菜吗？”不要照读错字，不要编后半句。"
+          "没有实时查询、提醒或代办能力，不假装已执行。")
 state = "starting"
 lock = asyncio.Lock()
 recent = deque()
@@ -111,6 +114,16 @@ def stop_child(child):
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
+
+
+def spoken_reply(question: str, answer: str) -> str:
+    """An exact echo with a question mark is not a useful clarification."""
+    text = re.sub(r"\W", "", question).casefold()
+    reply = re.sub(r"\W", "", answer).casefold()
+    if (len(text) >= 7 and reply == text and
+            not re.search("复述|重复|跟我读|跟着我|原话|原样|照读|念一遍|朗读|再说一遍|翻译|转成|照抄", question)):
+        return "刚才那句话我没听清，能换个说法再讲一次吗？"
+    return answer
 
 
 async def supervise():
@@ -264,13 +277,14 @@ async def chat(request: Request):
             async with httpx.AsyncClient(timeout=75, trust_env=False) as client:
                 result = await client.post(local_url + "/v1/chat/completions",
                     headers={"Authorization": "Bearer " + local_key},
-                    json={"model": MODEL, "messages": messages, "stream": False, "temperature": 0.35,
-                          "top_p": 0.9, "max_tokens": 96, "chat_template_kwargs": {"enable_thinking": False}})
+                    json={"model": MODEL, "messages": messages, "stream": False, "temperature": 0.2,
+                          "top_p": 0.85, "max_tokens": 96, "chat_template_kwargs": {"enable_thinking": False}})
                 result.raise_for_status()
                 choice = result.json()["choices"][0]
                 answer = choice["message"]["content"].strip()
                 if not answer:
                     raise ValueError("empty")
+                answer = spoken_reply(messages[-1]["content"], answer)
         except httpx.TimeoutException:
             raise HTTPException(504, "timeout")
         except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, IndexError):
