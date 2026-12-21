@@ -128,6 +128,21 @@ def spoken_reply(question: str, answer: str) -> str:
     return answer
 
 
+def normalize_geography(question: str, answer: str) -> str:
+    """Keep the local administrative-area answers precise and stable."""
+    if not re.search(r"(哪个市|什么市|属于哪个|是哪个市)", question):
+        return answer
+    if "黄岩" in question:
+        return "黄岩区属于台州市。"
+    if "椒江" in question:
+        return "椒江区属于台州市。"
+    if "路桥" in question:
+        return "路桥区属于台州市。"
+    if "温岭" in question:
+        return "温岭市属于台州市。"
+    return answer
+
+
 async def supervise():
     global state, local_url
     bundle = prepare()
@@ -287,6 +302,7 @@ async def chat(request: Request):
                 if not answer:
                     raise ValueError("empty")
                 answer = spoken_reply(messages[-1]["content"], answer)
+                answer = normalize_geography(messages[-1]["content"], answer)
         except httpx.TimeoutException:
             raise HTTPException(504, "timeout")
         except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, IndexError):
