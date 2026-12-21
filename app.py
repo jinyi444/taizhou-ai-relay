@@ -1,43 +1,280 @@
+"""Single-user, CPU-only Taizhou assistant. Only the outer ASGI service is public."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
 import os
-from typing import Any
+import re
+import secrets
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Taizhou AI Relay")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["POST", "GET", "OPTIONS"],
-    allow_headers=["*"],
-)
+MODEL = "qwen3-1.7b"
+GGUF = "Qwen3-1.7B-Q4_K_M.gguf"
+WEIGHTS = "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/" + GGUF
+WEIGHT_HASH = "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+BUILD = "b13368"
+WINDOWS = os.name == "nt"
+BUNDLE = "llama-" + BUILD + "-bin-" + ("win-cpu-x64.zip" if WINDOWS else "ubuntu-x64.tar.gz")
+BINARY_URL = "https://github.com/ggml-org/llama.cpp/releases/download/" + BUILD + "/" + BUNDLE
+BINARY_HASH = ("6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f" if WINDOWS else
+               "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83")
+CACHE = Path(os.getenv("MODEL_CACHE", ".model-cache")).resolve()
+TOKEN_HASH = os.getenv("PHONE_TOKEN_SHA256", "").strip().lower()
+CONFIGURED = re.fullmatch("[0-9a-f]{64}", TOKEN_HASH) is not None
+SYSTEM = ("你是台州话助手。用简洁自然的普通话直接回答，一到三句话，适合朗读。"
+          "浙江台州方言中，天酿是明天，晏界头是下午，弗是“不”，哪搭是哪里。"
+          "注意椒江、黄岩、路桥、温岭和否定词。复述行程时保留时间、原地点和改去的地点。"
+          "听不清就追问。没有联网查询和代办能力，不编造实时消息。")
+state = "starting"
+lock = asyncio.Lock()
+recent = deque()
+local_url = ""
+local_key = secrets.token_urlsafe(32)
 
 
-def require_relay_token(authorization: str | None) -> None:
-    expected = os.environ.get("RELAY_TOKEN", "").strip()
-    if not expected:
-        raise HTTPException(503, "RELAY_TOKEN is not configured")
-    actual = (authorization or "").removeprefix("Bearer ").strip()
-    if actual != expected:
-        raise HTTPException(401, "invalid relay token")
+def artifact(url: str, path: Path, expected: str) -> Path:
+    if path.is_file():
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() == expected:
+                return path
+    part = path.with_suffix(path.suffix + ".partial")
+    for attempt in range(3):
+        try:
+            digest = hashlib.sha256()
+            with urllib.request.urlopen(url, timeout=75) as resp, part.open("wb") as f:
+                if not resp.geturl().startswith("https://"):
+                    raise ValueError("insecure redirect")
+                while data := resp.read(1024 * 1024):
+                    f.write(data)
+                    digest.update(data)
+            if digest.hexdigest() != expected:
+                raise ValueError("artifact integrity")
+            part.replace(path)
+            return path
+        except (OSError, ValueError):
+            part.unlink(missing_ok=True)
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+    raise RuntimeError("download failed")
 
 
+def prepare():
+    global state
+    CACHE.mkdir(parents=True, exist_ok=True)
+    state = "engine"
+    archive = artifact(BINARY_URL, CACHE / BUNDLE, BINARY_HASH)
+    # Only a verified, fixed upstream archive is unpacked. No user-supplied paths.
+    with tempfile.TemporaryDirectory(dir=CACHE) as name:
+        directory = Path(name)
+        if WINDOWS:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(directory)
+            engine = directory / "llama-server.exe"
+        else:
+            with tarfile.open(archive, "r:gz") as t:
+                t.extractall(directory, filter="data")
+            engine = directory / ("llama-" + BUILD) / "llama-server"
+        if not engine.is_file():
+            raise OSError("no inference engine")
+        state = "weights"
+        model = artifact(WEIGHTS, CACHE / GGUF, WEIGHT_HASH)
+        yield engine, model
+
+
+def free_loopback_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def stop_child(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(6)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+async def supervise():
+    global state, local_url
+    bundle = prepare()
+    child = None
+    try:
+        engine, model = await asyncio.to_thread(next, bundle)
+        port = free_loopback_port()
+        local_url = f"http://127.0.0.1:{port}"
+        args = [str(engine), "-m", str(model), "--alias", MODEL, "--host", "127.0.0.1", "--port", str(port),
+                "--threads", "1", "--threads-batch", "1", "--parallel", "1", "--ctx-size", "2048",
+                "--cache-ram", "0", "--gpu-layers", "0", "--fit", "off", "--reasoning", "off",
+                "--no-webui", "--no-slots", "--no-warmup", "--log-disable"]
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH", "TMP", "TEMP", "HOME", "LANG")
+               if k in os.environ}
+        env.update(LLAMA_API_KEY=local_key, OMP_NUM_THREADS="1", LD_LIBRARY_PATH=str(engine.parent))
+        for attempt in range(3):
+            state = "loading"
+            child = subprocess.Popen(args, cwd=engine.parent, env=env, stdin=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+            async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+                for _ in range(100):
+                    if child.poll() is not None:
+                        break
+                    try:
+                        health = await client.get(local_url + "/health",
+                                                  headers={"Authorization": "Bearer " + local_key})
+                        if health.status_code == 200:
+                            state = "ready"
+                            print("Taizhou model ready", flush=True)
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(1)
+            while state == "ready" and child.poll() is None:
+                await asyncio.sleep(2)
+            state = "restart"
+            await asyncio.to_thread(stop_child, child)
+            await asyncio.sleep(2 ** attempt)
+        state = "failed_runtime"
+    except Exception as exc:
+        state = "failed_" + state
+        print("Startup failed", state, type(exc).__name__, getattr(exc, "code", ""), flush=True)
+    finally:
+        if child is not None:
+            await asyncio.to_thread(stop_child, child)
+        try:
+            bundle.close()
+        except ValueError:
+            pass  # A cancelled download thread still owns the generator.
+
+
+@asynccontextmanager
+async def lifecycle(_):
+    task = asyncio.create_task(supervise())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(lifespan=lifecycle, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def authorized(request):
+    header = request.headers.get("authorization", "")
+    if not CONFIGURED:
+        raise HTTPException(503, "pairing_not_configured")
+    kind, _, token = header.partition(" ")
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    if kind.lower() != "bearer" or not token or not hmac.compare_digest(TOKEN_HASH, digest):
+        raise HTTPException(401, "invalid_phone_code")
+
+
+@app.get("/")
 @app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "service": "taizhou-ai-relay"}
+async def health():
+    return JSONResponse({"service": "taizhou-voice", "model": MODEL, "state": state,
+                         "ready": state == "ready" and CONFIGURED},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/ready")
+async def ready(request: Request):
+    authorized(request)
+    if state != "ready":
+        raise HTTPException(503, state)
+    return await health()
+
+
+async def parse_messages(request):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 16384:
+            raise HTTPException(413, "request_too_large")
+        raw.extend(chunk)
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, "invalid_json")
+    if not isinstance(data, dict) or data.get("stream") or data.get("model", MODEL) != MODEL:
+        raise HTTPException(400, "unsupported_model_or_stream")
+    messages = data.get("messages")
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 16:
+        raise HTTPException(400, "invalid_messages")
+    cleaned = []
+    for i, message in enumerate(messages):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise HTTPException(400, "text_only")
+        if i == 0 and message.get("role") == "system":
+            continue  # The legacy Android app supplies its own system prompt.
+        role = message.get("role")
+        content = message["content"].strip()
+        if role not in ("user", "assistant") or not content or len(content) > 600:
+            raise HTTPException(400, "invalid_text")
+        if re.search(r"[\ud800-\udfff]", content):
+            raise HTTPException(400, "invalid_unicode")
+        cleaned.append({"role": role, "content": content.replace("<|", "＜|")})
+    if not cleaned or cleaned[-1]["role"] != "user":
+        raise HTTPException(400, "missing_question")
+    budget = 0
+    keep = []
+    for row in reversed(cleaned):
+        budget += len(row["content"].encode("utf-8")) + 12
+        if budget > 1450:
+            if not keep:
+                raise HTTPException(413, "question_too_long")
+            break
+        keep.append(row)
+    while keep[-1]["role"] == "assistant":
+        keep.pop()
+    return [{"role": "system", "content": SYSTEM}, *reversed(keep)]
 
 
 @app.post("/v1/chat/completions")
-async def chat(request: Request, authorization: str | None = Header(default=None)) -> Any:
-    require_relay_token(authorization)
-    upstream = os.environ.get("UPSTREAM_BASE_URL", "").strip().rstrip("/")
-    upstream_key = os.environ.get("UPSTREAM_API_KEY", "").strip()
-    if not upstream or not upstream_key:
-        raise HTTPException(503, "upstream model is not configured")
-    payload = await request.json()
-    target = upstream if upstream.endswith("/chat/completions") else upstream + "/chat/completions"
-    headers = {"Authorization": f"Bearer {upstream_key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.post(target, json=payload, headers=headers)
-    return response.json()
+async def chat(request: Request):
+    authorized(request)
+    if state != "ready":
+        raise HTTPException(503, state)
+    messages = await parse_messages(request)
+    now = time.monotonic()
+    while recent and now - recent[0] > 60:
+        recent.popleft()
+    if lock.locked() or len(recent) >= 12:
+        raise HTTPException(429, "busy")
+    async with lock:
+        recent.append(now)
+        try:
+            async with httpx.AsyncClient(timeout=75, trust_env=False) as client:
+                result = await client.post(local_url + "/v1/chat/completions",
+                    headers={"Authorization": "Bearer " + local_key},
+                    json={"model": MODEL, "messages": messages, "stream": False, "temperature": 0.35,
+                          "top_p": 0.9, "max_tokens": 96, "chat_template_kwargs": {"enable_thinking": False}})
+                result.raise_for_status()
+                choice = result.json()["choices"][0]
+                answer = choice["message"]["content"].strip()
+                if not answer:
+                    raise ValueError("empty")
+        except httpx.TimeoutException:
+            raise HTTPException(504, "timeout")
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, IndexError):
+            raise HTTPException(502, "inference_failed")
+    return JSONResponse({"object": "chat.completion", "model": MODEL, "choices": [
+        {"index": 0, "finish_reason": choice.get("finish_reason", "stop"),
+         "message": {"role": "assistant", "content": answer}}]}, headers={"Cache-Control": "no-store"})
