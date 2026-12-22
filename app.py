@@ -170,8 +170,19 @@ async def supervise():
                         health = await client.get(local_url + "/health",
                                                   headers={"Authorization": "Bearer " + local_key})
                         if health.status_code == 200:
+                            
+                            state = "warming"
+                            warmup = await client.post(local_url + "/v1/chat/completions",
+                                headers={"Authorization": "Bearer " + local_key},
+                                timeout=75,
+                                json={"model": MODEL,
+                                      "messages": [{"role": "user", "content": "你好"}],
+                                      "stream": False, "temperature": 0,
+                                      "max_tokens": 1,
+                                      "chat_template_kwargs": {"enable_thinking": False}})
+                            warmup.raise_for_status()
                             state = "ready"
-                            print("Taizhou model ready", flush=True)
+                            print("Taizhou model ready after warmup", flush=True)
                             break
                     except httpx.HTTPError:
                         pass
