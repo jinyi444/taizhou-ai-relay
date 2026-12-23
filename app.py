@@ -61,7 +61,7 @@ def artifact(url: str, path: Path, expected: str) -> Path:
     for attempt in range(3):
         try:
             digest = hashlib.sha256()
-            with urllib.request.urlopen(url, timeout=75) as resp, part.open("wb") as f:
+            with urllib.request.urlopen(url, timeout=120) as resp, part.open("wb") as f:
                 if not resp.geturl().startswith("https://"):
                     raise ValueError("insecure redirect")
                 while data := resp.read(1024 * 1024):
@@ -174,11 +174,12 @@ async def supervise():
                             state = "warming"
                             warmup = await client.post(local_url + "/v1/chat/completions",
                                 headers={"Authorization": "Bearer " + local_key},
-                                timeout=75,
+                                timeout=120,
                                 json={"model": MODEL,
-                                      "messages": [{"role": "user", "content": "你好"}],
-                                      "stream": False, "temperature": 0,
-                                      "max_tokens": 1,
+                                      "messages": [{"role": "system", "content": SYSTEM},
+                                                   {"role": "user", "content": "明天下午我不去椒江，改去温岭。请复述我的安排。"}],
+                                      "stream": False, "temperature": 0.2, "top_p": 0.85,
+                                      "max_tokens": 96,
                                       "chat_template_kwargs": {"enable_thinking": False}})
                             warmup.raise_for_status()
                             state = "ready"
@@ -302,7 +303,7 @@ async def chat(request: Request):
     async with lock:
         recent.append(now)
         try:
-            async with httpx.AsyncClient(timeout=75, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=120, trust_env=False) as client:
                 result = await client.post(local_url + "/v1/chat/completions",
                     headers={"Authorization": "Bearer " + local_key},
                     json={"model": MODEL, "messages": messages, "stream": False, "temperature": 0.2,
