@@ -82,6 +82,10 @@ def _trainer_environment() -> Dict[str, str]:
     # The trainer receives corpus paths and configuration, never service tokens.
     env.pop("PHONE_TOKEN_SHA256", None)
     env.pop("LEARNING_ADMIN_TOKEN_SHA256", None)
+    # Training runs in a temporary data directory. Keep the deployed service
+    # modules importable without giving the trainer a shell or broad paths.
+    module_root = str(Path(__file__).resolve().parent)
+    env["PYTHONPATH"] = module_root + os.pathsep + env.get("PYTHONPATH", "")
     return env
 
 
