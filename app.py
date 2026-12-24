@@ -21,7 +21,8 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from learning import LearningError, LearningStore, fetch_source, transcribe_pending
 
 MODEL = "qwen3-1.7b"
 GGUF = "Qwen3-1.7B-Q4_K_M.gguf"
@@ -36,6 +37,13 @@ BINARY_HASH = ("6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f
 CACHE = Path(os.getenv("MODEL_CACHE", ".model-cache")).resolve()
 TOKEN_HASH = os.getenv("PHONE_TOKEN_SHA256", "").strip().lower()
 CONFIGURED = re.fullmatch("[0-9a-f]{64}", TOKEN_HASH) is not None
+LEARNING_ADMIN_HASH = os.getenv("LEARNING_ADMIN_TOKEN_SHA256", "").strip().lower()
+LEARNING_ADMIN_CONFIGURED = re.fullmatch("[0-9a-f]{64}", LEARNING_ADMIN_HASH) is not None and LEARNING_ADMIN_HASH != TOKEN_HASH
+DATA_ROOT = os.environ.get("LEARNING_DATA_DIR", ".learning-data")
+if os.getenv("ALTARE")=="1":
+    # Keep the corpus outside the changing deployment working directory.
+    DATA_ROOT = Path(os.path.expanduser(DATA_ROOT)) if "LEARNING_DATA_DIR" in os.environ else Path.home()/".taizhou-learning"
+LEARNING_STORE = LearningStore(DATA_ROOT)
 SYSTEM = ("你是台州话日常聊天助手。用户可能说椒江、黄岩、路桥或温岭一带的吴语，也可能混说普通话。"
           "你的任务是先按整句话理解用户意图，再用自然、简短的普通话回答，适合手机朗读。"
           "不要逐词解释，不要主动翻译，不要复述词表，也不要把本提示中的例子当作用户说的话。"
@@ -61,7 +69,7 @@ def artifact(url: str, path: Path, expected: str) -> Path:
     for attempt in range(3):
         try:
             digest = hashlib.sha256()
-            with urllib.request.urlopen(url, timeout=120) as resp, part.open("wb") as f:
+            with urllib.request.urlopen(url, timeout=75) as resp, part.open("wb") as f:
                 if not resp.geturl().startswith("https://"):
                     raise ValueError("insecure redirect")
                 while data := resp.read(1024 * 1024):
@@ -77,6 +85,41 @@ def artifact(url: str, path: Path, expected: str) -> Path:
                 raise
             time.sleep(2 ** attempt)
     raise RuntimeError("download failed")
+
+
+WU = "sherpa-onnx-wenetspeech-wu-u2pp-conformer-ctc-zh-int8-2026-02-03"
+WU_ARCHIVE = "404d72ef1f229fe51d3043ecc2d2ded4abb9cef02234175aee97ae047e52c831"
+WU_MODEL = "9de8678c491a35616647bb6f47aa433d4399efdf7901f6dcc305792e003410ed"
+
+
+def prepare_asr():
+    """Only enable automatic downloads on explicit opt-in. Never extract archive paths."""
+    from model_release import TOKENS, digest
+    if os.getenv("LEARNING_FETCH_ASR") != "1":
+        return
+    root = LEARNING_STORE.root / "asr"
+    root.mkdir(exist_ok=True)
+    hashes = {"model.int8.onnx": WU_MODEL, "tokens.txt": TOKENS}
+    def valid(name):
+        return (root/name).is_file() and digest(root/name) == hashes[name]
+    if not all(valid(name) for name in hashes):
+        url = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{WU}.tar.bz2"
+        archive = artifact(url, root/"wu.tar.bz2", WU_ARCHIVE)
+        with tarfile.open(archive, "r|bz2") as tar:
+            for member in tar:
+                name = member.name.rsplit("/", 1)[-1]
+                if name not in hashes or not member.isfile() or member.name != WU+"/"+name:
+                    continue
+                part = root/(name+".part")
+                with tar.extractfile(member) as src, part.open("wb") as dest:
+                    while block := src.read(1024*1024):
+                        dest.write(block)
+                if digest(part) != hashes[name]:
+                    raise LearningError("asr_file_integrity")
+                part.replace(root/name)
+        if not all(valid(name) for name in hashes):
+            raise LearningError("asr_bundle_incomplete")
+    os.environ["LEARNING_ASR_MODEL_DIR"] = str(root)
 
 
 def prepare():
@@ -160,6 +203,7 @@ async def supervise():
         env.update(LLAMA_API_KEY=local_key, OMP_NUM_THREADS="1", LD_LIBRARY_PATH=str(engine.parent))
         for attempt in range(3):
             state = "loading"
+            ready = False
             child = subprocess.Popen(args, cwd=engine.parent, env=env, stdin=subprocess.DEVNULL,
                                      creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
             async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
@@ -170,7 +214,6 @@ async def supervise():
                         health = await client.get(local_url + "/health",
                                                   headers={"Authorization": "Bearer " + local_key})
                         if health.status_code == 200:
-                            
                             state = "warming"
                             warmup = await client.post(local_url + "/v1/chat/completions",
                                 headers={"Authorization": "Bearer " + local_key},
@@ -183,12 +226,13 @@ async def supervise():
                                       "chat_template_kwargs": {"enable_thinking": False}})
                             warmup.raise_for_status()
                             state = "ready"
+                            ready = True
                             print("Taizhou model ready after warmup", flush=True)
                             break
                     except httpx.HTTPError:
                         pass
                     await asyncio.sleep(1)
-            while state == "ready" and child.poll() is None:
+            while ready and child.poll() is None:
                 await asyncio.sleep(2)
             state = "restart"
             await asyncio.to_thread(stop_child, child)
@@ -208,12 +252,14 @@ async def supervise():
 
 @asynccontextmanager
 async def lifecycle(_):
-    task = asyncio.create_task(supervise())
+    task = asyncio.create_task(supervise() if os.getenv("LEARNING_ONLY")!="1" else asyncio.sleep(0))
+    learning_task = asyncio.create_task(learning_scheduler())
     try:
         yield
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        learning_task.cancel()
+        await asyncio.gather(task, learning_task, return_exceptions=True)
 
 
 app = FastAPI(lifespan=lifecycle, docs_url=None, redoc_url=None, openapi_url=None)
@@ -229,9 +275,101 @@ def authorized(request):
         raise HTTPException(401, "invalid_phone_code")
 
 
+def learning_authorized(request):
+    if not LEARNING_ADMIN_CONFIGURED:
+        raise HTTPException(503, "learning_admin_not_configured")
+    token = request.headers.get("x-learning-admin", "")
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    if not token or not hmac.compare_digest(LEARNING_ADMIN_HASH, digest):
+        raise HTTPException(401, "invalid_learning_admin_code")
+
+
+async def learning_json(request: Request, maximum: int = 16384):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > maximum:
+            raise HTTPException(413, "learning_request_too_large")
+        raw.extend(chunk)
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, "invalid_json")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "object_required")
+    return data
+
+
+def learning_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, LearningError):
+        return HTTPException(400, str(exc))
+    return HTTPException(500, "learning_failed")
+
+
+batch_lock=asyncio.Lock()
+
+
+async def exclusive_work(fn, *args, asr=False):
+    if batch_lock.locked():
+        raise HTTPException(409,"busy")
+    async with batch_lock:
+        if asr:
+            await asyncio.to_thread(prepare_asr)
+        return await asyncio.to_thread(fn,*args)
+
+async def batch():
+    from learn import run
+    try:
+        result = await exclusive_work(run, LEARNING_STORE, 12 if os.getenv("LEARNING_WENLING")=="1" else 0, asr=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await asyncio.to_thread(LEARNING_STORE.record_batch,0,[type(exc).__name__])
+        raise HTTPException(503,"learning_batch_failed") from exc
+    await asyncio.to_thread(LEARNING_STORE.record_batch,result["processed"],result["errors"])
+    return result
+
+async def learning_scheduler():
+    if not LEARNING_ADMIN_CONFIGURED or not (os.getenv("LEARNING_SOURCE_URLS") or os.getenv("LEARNING_WENLING")=="1"):
+        return
+    interval=os.getenv("LEARNING_COLLECT_INTERVAL_SECONDS","86400")
+    interval=max(3600,int(interval)) if interval.isascii() and interval.isdigit() and len(interval)<9 else 86400
+    if os.getenv("ALTARE_ENV")=="preview":
+        return
+    if os.getenv("LEARNING_ONLY")!="1":
+        for _ in range(180):
+            if state=="ready": break
+            await asyncio.sleep(1)
+    while True:
+        previous=await asyncio.to_thread(LEARNING_STORE.last_batch)
+        delay=min(interval,previous.get("at",0)+interval-time.time())
+        if delay>0:
+            await asyncio.sleep(delay)
+            continue
+        try:
+            result=await batch()
+            print("Learning batch", result["processed"],result["errors"],flush=True)
+        except Exception as exc:
+            print("Learning batch skipped",type(exc).__name__,flush=True)
+        await asyncio.sleep(60)
+
+@app.get("/v1/learning/status")
+async def learning_status(request: Request):
+    learning_authorized(request)
+    from learn import report
+    status=dict(await asyncio.to_thread(report,LEARNING_STORE),busy=batch_lock.locked(),
+                last_batch=await asyncio.to_thread(LEARNING_STORE.last_batch),
+                wenling=os.getenv("LEARNING_WENLING")=="1",commit=os.getenv("ALTARE_GIT_COMMIT_SHA","")[:12])
+    return JSONResponse(status,headers={"Cache-Control":"no-store"})
+
+@app.post("/v1/learning/run")
+async def learning_run(request: Request):
+    learning_authorized(request)
+    return await batch()
+
 @app.get("/")
 @app.get("/health")
 async def health():
+    if os.getenv("LEARNING_ONLY")=="1": return {"service":"taizhou-learning","ready":LEARNING_ADMIN_CONFIGURED and CONFIGURED}
     return JSONResponse({"service": "taizhou-voice", "model": MODEL, "state": state,
                          "ready": state == "ready" and CONFIGURED},
                         headers={"Cache-Control": "no-store"})
@@ -240,9 +378,151 @@ async def health():
 @app.get("/ready")
 async def ready(request: Request):
     authorized(request)
+    if os.getenv("LEARNING_ONLY")=="1":
+        if not LEARNING_ADMIN_CONFIGURED: raise HTTPException(503,"learning_admin_not_configured")
+        return await health()
     if state != "ready":
         raise HTTPException(503, state)
     return await health()
+
+
+@app.post("/v1/learning/sources")
+async def learning_register_source(request: Request):
+    learning_authorized(request)
+    data = await learning_json(request)
+    try:
+        source = await asyncio.to_thread(LEARNING_STORE.register_source, data.get("url"),
+                                         data.get("title", ""), data.get("region", ""), data.get("license", ""))
+    except Exception as exc:
+        raise learning_error(exc)
+    return JSONResponse({"source": source}, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/learning/collect")
+async def learning_collect(request: Request):
+    learning_authorized(request)
+    data = await learning_json(request)
+    try:
+        result = await exclusive_work(fetch_source, LEARNING_STORE, data.get("url"))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise learning_error(exc)
+    return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/learning/clips")
+async def learning_list_clips(request: Request, status: str | None = None, limit: int = 100, before: int = 0):
+    learning_authorized(request)
+    try:
+        if not 0 <= before < 2**63:
+            raise LearningError("invalid_cursor")
+        clips = await asyncio.to_thread(LEARNING_STORE.list_clips, status, limit, before)
+    except Exception as exc:
+        raise learning_error(exc)
+    for item in clips: item.pop("path",None)
+    return JSONResponse({"clips": clips}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/learning/clips/{clip_id}/audio")
+async def learning_audio(clip_id: int, request: Request):
+    learning_authorized(request)
+    if not 1 <= clip_id < 2**63:
+        raise HTTPException(400,"invalid_clip")
+    path=await asyncio.to_thread(LEARNING_STORE.clip_path,clip_id)
+    if not path:
+        raise HTTPException(404,"audio_not_found")
+    return FileResponse(path,media_type="audio/wav",headers={"Cache-Control":"private, no-store"})
+
+
+@app.post("/v1/learning/transcribe")
+async def learning_transcribe(request: Request):
+    learning_authorized(request)
+    data = await learning_json(request)
+    try:
+        limit=data.get("limit",5)
+        if type(limit)!=int or not 1<=limit<=100: raise LearningError("invalid_limit")
+        result = await exclusive_work(transcribe_pending, LEARNING_STORE, limit, asr=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise learning_error(exc)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/learning/clips/{clip_id}/label")
+async def learning_label_clip(clip_id: int, request: Request):
+    learning_authorized(request)
+    if not 1 <= clip_id < 2**63:
+        raise HTTPException(400,"invalid_clip")
+    data = await learning_json(request)
+    text = data.get("text")
+    status_value = data.get("status", "accepted")
+    if not isinstance(status_value,str): raise HTTPException(400,"invalid_status")
+    try:
+        clip=await asyncio.to_thread(LEARNING_STORE.review,clip_id,status_value,text)
+        clip.pop("path",None)
+    except Exception as exc:
+        raise learning_error(exc)
+    return JSONResponse({"clip": clip}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/learning/models/{version}/artifact")
+async def learning_upload_model(version: str, request: Request):
+    learning_authorized(request)
+    from model_release import MAX
+    if not re.fullmatch("[1-9][0-9]{0,8}",version):
+        raise HTTPException(400,"invalid_version")
+    with tempfile.NamedTemporaryFile(dir=LEARNING_STORE.models,delete=False) as out:
+        tmp=Path(out.name)
+    try:
+        with tmp.open("wb") as out:
+            async for chunk in request.stream():
+                if out.tell()+len(chunk)>MAX: raise HTTPException(413,"model_too_large")
+                out.write(chunk)
+        model=await asyncio.to_thread(LEARNING_STORE.stage_model,version,tmp)
+        model.pop("path",None)
+    except LearningError as exc:
+        raise learning_error(exc)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return JSONResponse({"model": model}, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/learning/models/{version}/approve")
+async def learning_approve_model(version: str, request: Request):
+    learning_authorized(request)
+    data = await learning_json(request)
+    try:
+        model = await asyncio.to_thread(LEARNING_STORE.approve_model, version, data.get("metrics", data))
+    except Exception as exc:
+        raise learning_error(exc)
+    model.pop("path",None)
+    return JSONResponse({"model": model}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/models/latest")
+async def latest_model(request: Request):
+    authorized(request)
+    model = await asyncio.to_thread(LEARNING_STORE.latest_model)
+    if not model:
+        raise HTTPException(404, "no_approved_model")
+    return JSONResponse({"version": model["version"], "base_model": model["base_model"],
+                         "sha256": model["sha256"], "bytes": model["bytes"],
+                         "signature": json.loads(model["metrics"])["signature"],
+                         "download": "/v1/models/" + model["version"] + "/download"},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v1/models/{version}/download")
+async def download_model(version: str, request: Request):
+    authorized(request)
+    model = await asyncio.to_thread(LEARNING_STORE.model, version)
+    if not model or model["status"] != "approved" or not Path(model["path"]).is_file():
+        raise HTTPException(404, "model_not_found")
+    return FileResponse(model["path"], media_type="application/octet-stream",
+                        filename=Path(model["path"]).name,
+                        headers={"Cache-Control": "no-store", "X-Model-SHA256": model["sha256"]})
 
 
 async def parse_messages(request):
