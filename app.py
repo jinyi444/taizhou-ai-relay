@@ -308,13 +308,13 @@ def learning_error(exc: Exception) -> HTTPException:
 batch_lock=asyncio.Lock()
 
 
-async def exclusive_work(fn, *args, asr=False):
+async def exclusive_work(fn, *args, asr=False, **kwargs):
     if batch_lock.locked():
         raise HTTPException(409,"busy")
     async with batch_lock:
         if asr:
             await asyncio.to_thread(prepare_asr)
-        return await asyncio.to_thread(fn,*args)
+        return await asyncio.to_thread(fn,*args,**kwargs)
 
 async def batch():
     from learn import run
@@ -327,6 +327,15 @@ async def batch():
         raise HTTPException(503,"learning_batch_failed") from exc
     await asyncio.to_thread(LEARNING_STORE.record_batch,result["processed"],result["errors"])
     return result
+
+async def train_candidate(version=None, dry_run=False):
+    from training import run_training
+    try:
+        return await exclusive_work(run_training, LEARNING_STORE, version, dry_run=dry_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise learning_error(exc)
 
 async def learning_scheduler():
     if not LEARNING_ADMIN_CONFIGURED or not (os.getenv("LEARNING_SOURCE_URLS") or os.getenv("LEARNING_WENLING")=="1"):
@@ -348,6 +357,12 @@ async def learning_scheduler():
         try:
             result=await batch()
             print("Learning batch", result["processed"],result["errors"],flush=True)
+            if os.getenv("LEARNING_AUTO_TRAIN") == "1":
+                try:
+                    trained=await train_candidate()
+                    print("Learning model candidate",trained["model"]["version"],flush=True)
+                except Exception as exc:
+                    print("Learning training skipped",type(exc).__name__,flush=True)
         except Exception as exc:
             print("Learning batch skipped",type(exc).__name__,flush=True)
         await asyncio.sleep(60)
@@ -356,15 +371,47 @@ async def learning_scheduler():
 async def learning_status(request: Request):
     learning_authorized(request)
     from learn import report
+    from training import readiness
+    try:
+        train_ready=await asyncio.to_thread(readiness,LEARNING_STORE)
+    except LearningError as exc:
+        train_ready={"ready":False,"reasons":[str(exc)]}
     status=dict(await asyncio.to_thread(report,LEARNING_STORE),busy=batch_lock.locked(),
                 last_batch=await asyncio.to_thread(LEARNING_STORE.last_batch),
+                training=train_ready,
+                last_training=await asyncio.to_thread(LEARNING_STORE.latest_training),
                 wenling=os.getenv("LEARNING_WENLING")=="1",commit=os.getenv("ALTARE_GIT_COMMIT_SHA","")[:12])
     return JSONResponse(status,headers={"Cache-Control":"no-store"})
+
+@app.get("/v1/learning/training")
+async def learning_training_status(request: Request):
+    learning_authorized(request)
+    from training import readiness
+    try:
+        ready=await asyncio.to_thread(readiness,LEARNING_STORE)
+    except LearningError as exc:
+        ready={"ready":False,"reasons":[str(exc)]}
+    return JSONResponse({"training":ready,
+                         "last_training":await asyncio.to_thread(LEARNING_STORE.latest_training),
+                         "busy":batch_lock.locked()}, headers={"Cache-Control":"no-store"})
 
 @app.post("/v1/learning/run")
 async def learning_run(request: Request):
     learning_authorized(request)
     return await batch()
+
+@app.post("/v1/learning/train")
+async def learning_train(request: Request):
+    learning_authorized(request)
+    data=await learning_json(request)
+    version=data.get("version")
+    if version is not None and (not isinstance(version,str) or not re.fullmatch("[1-9][0-9]{0,8}",version)):
+        raise HTTPException(400,"invalid_version")
+    dry_run=data.get("dry_run",False)
+    if not isinstance(dry_run,bool):
+        raise HTTPException(400,"invalid_dry_run")
+    return JSONResponse(await train_candidate(version,dry_run),status_code=201,
+                        headers={"Cache-Control":"no-store"})
 
 @app.get("/")
 @app.get("/health")
@@ -499,6 +546,21 @@ async def learning_approve_model(version: str, request: Request):
         raise learning_error(exc)
     model.pop("path",None)
     return JSONResponse({"model": model}, headers={"Cache-Control": "no-store"})
+
+@app.get("/v1/learning/models/{version}/candidate")
+async def learning_candidate(version: str, request: Request):
+    learning_authorized(request)
+    if not re.fullmatch("[1-9][0-9]{0,8}",version):
+        raise HTTPException(400,"invalid_version")
+    with LEARNING_STORE.connection() as db:
+        row=db.execute("SELECT * FROM models WHERE version=? AND status='candidate'",(version,)).fetchone()
+    candidate=Path(row["path"]) if row else None
+    if (not row or candidate is None or not candidate.is_file() or candidate.is_symlink() or
+            candidate.parent != LEARNING_STORE.models):
+        raise HTTPException(404,"candidate_not_found")
+    return FileResponse(candidate, media_type="application/octet-stream",
+                        filename=candidate.name,
+                        headers={"Cache-Control":"private, no-store", "X-Model-SHA256":row["sha256"]})
 
 
 @app.get("/v1/models/latest")

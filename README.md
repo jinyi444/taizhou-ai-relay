@@ -34,6 +34,11 @@
 | LEARNING_DATA_DIR | SQLite、录音和模型的可写目录。Altare 默认使用用户主目录下的 .taizhou-learning。应使用持久存储并另做备份，部署切换前后核对数据 |
 | LEARNING_COLLECT_INTERVAL_SECONDS | 默认 86400，最短 3600。保留批次记录后重启会等到下次到期。预览环境不启用后台采集 |
 | LEARNING_ONLY | 仅在独立运行学习服务时设为 1。与聊天共用实例时保持未设置 |
+| LEARNING_AUTO_TRAIN | 设为 1 后，每次采集批次结束会检查训练门槛并尝试生成候选。默认关闭 |
+| LEARNING_TRAIN_COMMAND | 受控训练器命令模板，必须包含 `{manifest}`、`{output}`、`{version}` 三个占位符。命令以无 shell 子进程运行 |
+| LEARNING_TRAIN_MIN_CLIPS | 默认 50。只有人工 accepted 且来源有许可的录音才计入 |
+| LEARNING_TRAIN_MIN_SECONDS | 默认 300。人工 accepted 录音累计时长门槛 |
+| LEARNING_TRAIN_TIMEOUT_SECONDS | 默认 7200，最长 21600。训练超时会标记失败，不产生候选 |
 
 内置来源为 [温岭田野录音](https://zenodo.org/records/21759387)，Karl Brugmannn，CC BY 4.0。按范围读取已核对的 WAV，转为 16 kHz 单声道 PCM 并切段。文件名只用作待核对的提示。其他来源需先经管理员登记许可和地区，将确切的 HTTPS 域名加入 LEARNING_ALLOWED_HOSTS。LEARNING_SOURCE_URLS 仅接受登记过的直链，两者用逗号分隔。禁止填写含凭证的地址。拒绝重定向、播放列表及未允许的域名。
 
@@ -44,7 +49,10 @@
 - GET /status 查看音频数、时长、状态分布、忙闲、最近批次错误及当前提交。手动 POST /run 会真实采集下一批。若正在处理则返回 409。
 - POST /sources 登记 url、title、region、license。POST /collect 接受 url。POST /transcribe 接受 1 到 100 的 limit。已处理项不会再次入队。
 - GET /clips 可按 status、limit 筛选，before 填上一页最后一条 id。GET /clips/{id}/audio 读取校验通过的片段。POST /clips/{id}/label 提交 status 和 text。只有人工听校后才可标 accepted，尚未确认的保留 review 或 candidate。文本分数仅供筛选。
+- GET /training 查看人工训练集门槛和最近作业。POST /train 可手动启动受门槛保护的训练。训练器只接收人工 accepted、已核验完整性且有许可来源的 WAV 与文本，产物只进入 candidate，不会直接上线。训练命令不能读取服务令牌。
+- 管理员可用 GET /models/{version}/candidate 取回候选做离线评测。手机凭证只能访问已批准的 `/v1/models/latest`，无法读取 candidate。
 - POST /models/{version}/artifact 以请求体传 ONNX 文件。POST /models/{version}/approve 需要通过离线评测并提供匹配的签名，单个 passed 标志无效。版本须严格递增，已提交的版本不可覆盖。私钥只在离线评测机保管。
+- 自动评测和签名由受信任的离线流水线运行。它把 candidate 送入 `voice-android/tests/evaluate_update.py`，只有基线无回归、关键样本通过且签名匹配时，才调用 approve。服务端没有私钥，服务端或训练器异常只会留下 blocked/failed 记录。
 - 手机用原配对 Bearer 码查询 GET /v1/models/latest 和 GET /v1/models/{version}/download。没有合格版本时返回 404。0.7.0 候选客户端支持同源获取、验签及回退，0.6.14 使用内置模型。
 
 上线检查须分别核对健康、配对聊天、管理权限隔离、最近一批 processed 与 errors、音频校验、重启后数据保留。正式服务不上传演练模型。记录最近成功批次和条数，避免把仅能访问健康页误认为学习已生效。

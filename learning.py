@@ -211,6 +211,20 @@ class LearningStore:
                 created_at INTEGER NOT NULL,
                 approved_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS training_runs (
+                id INTEGER PRIMARY KEY,
+                version TEXT,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                status TEXT NOT NULL,
+                clips INTEGER NOT NULL DEFAULT 0,
+                seconds REAL NOT NULL DEFAULT 0,
+                command TEXT NOT NULL DEFAULT '',
+                artifact_sha256 TEXT,
+                artifact_bytes INTEGER,
+                details TEXT NOT NULL DEFAULT '{}',
+                error TEXT
+            );
             """)
 
     def register_source(self, url: str, title: str = "", region: str = "", license_name: str = "") -> Dict[str, Any]:
@@ -332,7 +346,10 @@ class LearningStore:
             row=db.execute("SELECT * FROM clips WHERE id=?",(clip_id,)).fetchone()
             if not row or row["status"] in ("pending","transcribing","needs_audio_extraction"):
                 raise LearningError("clip_not_reviewable")
-            if status=="accepted" and (not self.has_clip(clip_id) or not db.execute(
+            clip_file=self.clips/(row["sha256"]+".wav")
+            intact=(clip_file.is_file() and not clip_file.is_symlink() and
+                    clip_file.parent==self.clips and sha256_bytes(clip_file.read_bytes())==row["sha256"])
+            if status=="accepted" and (not intact or not db.execute(
                     "SELECT 1 FROM origins o JOIN sources s ON o.source_id=s.id WHERE clip_id=? AND s.license!=''",(clip_id,)).fetchone()):
                 raise LearningError("licensed_clip_required")
             if status=="accepted":
@@ -384,6 +401,60 @@ class LearningStore:
         for row in rows:
             if verify(row,json.loads(row["metrics"])): return dict(row)
         return None
+
+    def training_examples(self):
+        """Return only human-labelled, licensed and integrity-checked examples.
+
+        Machine candidates and review items are intentionally excluded. A
+        missing or changed WAV is a hard error so a trainer cannot silently
+        learn from an incomplete corpus.
+        """
+        with self.lock, self.connection() as db:
+            rows = db.execute("""SELECT c.id,c.sha256,c.path,c.duration,c.normalized_text,
+                    o.reference,s.license
+                FROM clips c
+                JOIN origins o ON o.clip_id=c.id
+                JOIN sources s ON s.id=o.source_id
+                WHERE c.status='accepted' AND c.normalized_text IS NOT NULL
+                  AND c.normalized_text!='' AND s.license!=''
+                GROUP BY c.id ORDER BY c.id""").fetchall()
+        result=[]
+        for row in rows:
+            path=self.clip_path(row["id"])
+            if path is None or sha256_bytes(path.read_bytes()) != row["sha256"]:
+                raise LearningError("training_audio_integrity")
+            result.append(dict(row, path=str(path)))
+        return result
+
+    def next_model_version(self):
+        with self.lock, self.connection() as db:
+            row=db.execute("SELECT max(CAST(version AS INTEGER)) FROM models").fetchone()
+        return str((row[0] or 0)+1)
+
+    def start_training(self, version, clips, seconds, command):
+        with self.lock, self.connection() as db:
+            row=db.execute("""INSERT INTO training_runs(version,started_at,status,clips,seconds,command)
+                VALUES(?,?,?,?,?,?) RETURNING *""", (version,utc_now(),"running",clips,seconds,command)).fetchone()
+        return dict(row)
+
+    def finish_training(self, run_id, status, *, artifact_sha256=None, artifact_bytes=None,
+                        details=None, error=None):
+        with self.lock, self.connection() as db:
+            row=db.execute("""UPDATE training_runs SET finished_at=?,status=?,artifact_sha256=?,
+                    artifact_bytes=?,details=?,error=? WHERE id=? RETURNING *""",
+                    (utc_now(),status,artifact_sha256,artifact_bytes,json.dumps(details or {},ensure_ascii=False),
+                     error,run_id)).fetchone()
+        if row is None: raise LearningError("training_run_not_found")
+        return dict(row)
+
+    def latest_training(self):
+        with self.lock, self.connection() as db:
+            row=db.execute("SELECT * FROM training_runs ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None: return {}
+        result=dict(row)
+        try: result["details"]=json.loads(result["details"])
+        except (TypeError,ValueError): pass
+        return result
 
 
 class TaizhouTranscriber:
