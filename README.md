@@ -40,6 +40,8 @@
 | LEARNING_TRAIN_MIN_SECONDS | 默认 300。人工 accepted 录音累计时长门槛 |
 | LEARNING_TRAIN_TIMEOUT_SECONDS | 默认 7200，最长 21600。训练超时会标记失败，不产生候选 |
 
+当前仓库内置的 `train_wenet_candidate.py` 是受控的 CTC 输出层校准器。它读取训练清单中的已接受文本，更新兼容 ONNX 图的最终 CTC bias，并把样本摘要写入模型元数据。编码器、词表和手机验签格式保持不变。它需要 `onnx` 依赖，产物仍必须经过可信机器的固定样本回归、私钥签名和手机端完整性检查。原始 WenetSpeech-Wu PyTorch checkpoint 不在服务端，因此本工具不执行完整声学网络微调。
+
 内置来源为 [温岭田野录音](https://zenodo.org/records/21759387)，Karl Brugmannn，CC BY 4.0。按范围读取已核对的 WAV，转为 16 kHz 单声道 PCM 并切段。文件名只用作待核对的提示。其他来源需先经管理员登记许可和地区，将确切的 HTTPS 域名加入 LEARNING_ALLOWED_HOSTS。LEARNING_SOURCE_URLS 仅接受登记过的直链，两者用逗号分隔。禁止填写含凭证的地址。拒绝重定向、播放列表及未允许的域名。
 
 ### 接口和验收
