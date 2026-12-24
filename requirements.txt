@@ -5,4 +5,3 @@ cryptography==51.0.1
 numpy==2.5.5
 soundfile==0.14.0
 sherpa-onnx==2.0.4
-imageio-ffmpeg==0.8.2
